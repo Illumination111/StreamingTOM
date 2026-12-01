@@ -1,6 +1,5 @@
 """Native Qwen CTR + OQM, reusing upstream selection and packed quantization."""
 import torch
-from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import apply_rotary_pos_emb_vision
 from streamingtom.modules.ctr import CTR
 from streamingtom.modules.oqm import OQM
 from streamingtom.modules.attention_processor import StreamingTOMAttentionProcessor
@@ -27,6 +26,7 @@ class Policy:
         self._vision_scores = None
 
     def reset(self):
+        self.linear_state = None
         self.oqm = None
         self.ctr = None
         self.selector = None
@@ -51,6 +51,10 @@ class Policy:
         old = getattr(self, '_vision_handle', None)
         if old is not None:
             old.remove()
+        self.linear_state = getattr(engine.system_cache, 'linear_state', None)
+        if hasattr(engine, 'vision_hook'):
+            self._vision_handle = engine.vision_hook(self)
+            return
         self._vision_handle = engine.model.model.visual.blocks[-1].attn.register_forward_pre_hook(
             self._observe_vision, with_kwargs=True)
         engine._hooks.append(self._vision_handle)
@@ -59,6 +63,7 @@ class Policy:
         hidden = kwargs.get('hidden_states', args[0] if args else None)
         cu = kwargs.get('cu_seqlens', args[1] if len(args) > 1 else None)
         q, k, _ = module.qkv(hidden).reshape(hidden.shape[0], 3, module.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+        from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import apply_rotary_pos_emb_vision
         q, k = apply_rotary_pos_emb_vision(q, k, *kwargs['position_embeddings'])
         scores = []
         # Observe incoming attention without replacing the vision forward result.
@@ -74,14 +79,21 @@ class Policy:
     def ingest(self, engine, features, positions, grid):
         if self._vision_scores is None:
             raise RuntimeError('native vision attention was not observed')
-        visual = engine.model.model.visual
-        merge = visual.spatial_merge_size ** 2
-        window_index, _ = visual.get_window_index(grid)
-        attention = self._vision_scores.reshape(-1, merge).mean(-1)[window_index.argsort()].unsqueeze(0)
+        if hasattr(engine, 'vision_hook'):
+            attention = self._vision_scores.reshape(1, features.shape[1])
+        else:
+            visual = engine.model.model.visual
+            merge = visual.spatial_merge_size ** 2
+            window_index, _ = visual.get_window_index(grid)
+            attention = self._vision_scores.reshape(-1, merge).mean(-1)[window_index.argsort()].unsqueeze(0)
         self._vision_scores = None
         self.ctr.retain_tokens = min(self.config.retain_tokens, features.shape[1])
-        static, dynamic = self.ctr._classify_tokens(features, self.ctr_state)
-        compressed = self.ctr._compress_single_frame(0, features, attention, static, dynamic).unsqueeze(0)
+        # DeepStack residuals follow the same token selections and merger weights.
+        # Only the primary visual embedding defines similarity and cluster membership.
+        width = engine.embedding.embedding_dim
+        metric = features[..., :width].contiguous() if features.shape[-1] != width else features
+        static, dynamic = self.ctr._classify_tokens(metric, self.ctr_state)
+        compressed = self.ctr._compress_single_frame(0, features, attention, static, dynamic, metric[0]).unsqueeze(0)
         pos = positions[:, :, self.ctr.last_selected_positions]
         if self.pending_features is not None:
             compressed = torch.cat((self.pending_features[0], compressed), 1)
@@ -93,6 +105,7 @@ class Policy:
             return
         cache = self._window_cache(engine)
         output = engine.forward(compressed[:, :count], cache, pos[:, :, :count])
+        self.linear_state = getattr(output.past_key_values, 'linear_state', None)
         new = [(k[:, :, -count:].clone(), v[:, :, -count:].clone()) for k, v in pairs(output.past_key_values)]
         for i, (k, v) in enumerate(new):
             self.oqm.store_kv_cache('stream', i, k, v)
@@ -101,8 +114,11 @@ class Policy:
 
     def _window_cache(self, engine):
         # Official OQM window reconstruction includes the exact system prefix.
-        return cache_from([self.oqm.get_windowed_kv('stream', i)
+        cache = cache_from([self.oqm.get_windowed_kv('stream', i)
                            for i in range(len(engine.system_cache.layers))])
+        if self.linear_state is not None:
+            cache.linear_state = self.linear_state
+        return cache
 
     def tail_context(self, engine):
         return self._window_cache(engine)
@@ -121,6 +137,8 @@ class Policy:
             self.selection_trace[i] = indices.cpu().tolist()
             return self.oqm.get_selective_kv('stream', i, indices)
         cache = retrieval_cache(engine.system_cache, select)
+        if self.linear_state is not None:
+            cache.linear_state = self.linear_state
         if self.pending_features is not None:
             features, positions = self.pending_features
             output = engine.forward(features, self._window_cache(engine), positions)
@@ -132,5 +150,5 @@ class Policy:
             return {}
         return {'quantized_archive': self.oqm.quantized_storage, 'group_keys': self.oqm.group_keys,
                 'batch_metadata': self.oqm.batch_metadata, 'stored_tokens': self.oqm.stored_tokens_count,
-                'ctr_state': self.ctr_state, 'last_centroid_indices': getattr(self.ctr, 'last_selected_positions', None), 'pending_features': self.pending_features,
+                'linear_state': self.linear_state, 'ctr_state': self.ctr_state, 'last_centroid_indices': getattr(self.ctr, 'last_selected_positions', None), 'pending_features': self.pending_features,
                 'retrieval_trace': self.selection_trace, 'vision_scores': self._vision_scores}

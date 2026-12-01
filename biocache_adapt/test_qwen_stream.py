@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+from streamingtom.modules.oqm import OQM
 from .qwen_stream import QwenStreamAdapter, StreamConfig, limit_cpu, pairs, parse_answer, storage_report, retrieval_cache
 
 MODEL = '/publicdata/model/Qwen2.5-VL-7B-Instruct'
@@ -136,6 +137,24 @@ class NativeQwenTests(unittest.TestCase):
         self.assertLess(float(masks[0][0, 0, 0, 3]), -1e10)
         self.assertLess(float(masks[0][0, 0, 1, 4]), -1e10)
         self.assertTrue(torch.isfinite(output.last_hidden_state).all())
+
+    def test_oqm_window_keeps_exact_suffix_for_partial_group(self):
+        oqm = OQM({'oqm_retrieval_max_tokens': 12544, 'oqm_enable_quantization': True,
+                   'oqm_group_size': 50, 'oqm_init_token_count': 15,
+                   'oqm_sliding_window_size': 450, 'oqm_quantization_bits': 4})
+        prefix = torch.ones(1, 1, 15, 2)
+        oqm.store_system_prompt('video', 0, prefix, -prefix)
+        start = 0
+        for size in (200, 50, 50, 50, 50, 50):
+            keys = torch.arange(start, start + size, dtype=torch.float32).view(1, 1, size, 1)
+            keys = keys.expand(-1, -1, -1, 2).contiguous()
+            oqm.store_kv_cache('video', 0, keys, -keys)
+            start += size
+        full = oqm.get_windowed_kv('video', 0)
+        oqm.sliding_window_size = 392
+        for window, history in zip(oqm.get_windowed_kv('video', 0), full):
+            expected = torch.cat((history[:, :, :15], history[:, :, -392:]), dim=2)
+            torch.testing.assert_close(window, expected, rtol=0, atol=0)
 
     def test_dialogue_future_guard_and_total_budget(self):
         a = self.adapter

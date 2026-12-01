@@ -32,7 +32,7 @@ class CTR:
         return features[selected_positions], selected_positions
 
     def _select_and_merge_tokens_by_dpc(self, features: torch.Tensor, mask: torch.Tensor,
-                                        num_clusters: int, k: int, beta: float) -> Tuple[torch.Tensor, torch.Tensor]:
+                                        num_clusters: int, k: int, beta: float, metric_features=None) -> Tuple[torch.Tensor, torch.Tensor]:
         if num_clusters <= 0 or not mask.any():
             device = features.device
             return (torch.zeros(0, features.shape[-1], device=device, dtype=features.dtype),
@@ -46,7 +46,8 @@ class CTR:
             return (torch.zeros(0, features.shape[-1], device=device, dtype=features.dtype),
                     torch.tensor([], device=device, dtype=torch.long))
 
-        centroid_indices = self._dpc_cluster(masked_features, num_clusters, k)
+        metric = masked_features if metric_features is None else metric_features[mask]
+        centroid_indices = self._dpc_cluster(metric, num_clusters, k)
         positions = torch.where(mask)[0]
         selected_positions = positions[centroid_indices]
 
@@ -54,7 +55,7 @@ class CTR:
             return masked_features[centroid_indices], selected_positions
 
         with torch.no_grad():
-            dist_matrix = torch.cdist(masked_features.float(), masked_features.float()) / (embed_dim ** 0.5)
+            dist_matrix = torch.cdist(metric.float(), metric.float()) / (metric.shape[-1] ** 0.5)
 
         all_indices = torch.arange(seq_len, device=features.device)
         non_center_mask = ~torch.isin(all_indices, centroid_indices)
@@ -124,7 +125,7 @@ class CTR:
 
     def _compress_single_frame(self, frame_idx: int, vision_features_batch: torch.Tensor,
                                attention_scores_batch: torch.Tensor,
-                               static_masks: torch.Tensor, dynamic_masks: torch.Tensor) -> torch.Tensor:
+                               static_masks: torch.Tensor, dynamic_masks: torch.Tensor, metric_features=None) -> torch.Tensor:
         frame_features = vision_features_batch[frame_idx]
         frame_scores = attention_scores_batch[frame_idx]
         static_mask = static_masks[frame_idx]
@@ -153,7 +154,7 @@ class CTR:
 
         if static_budget > 0:
             feats, pos = self._select_and_merge_tokens_by_dpc(
-                frame_features, static_mask, static_budget, self.k, self.beta)
+                frame_features, static_mask, static_budget, self.k, self.beta, metric_features)
             if feats.numel() > 0:
                 collected_features.append(feats)
                 collected_positions.append(pos)

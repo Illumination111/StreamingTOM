@@ -432,6 +432,7 @@ class OQM:
                 full_batches_from_end = []
                 partial_batch_idx = -1
                 partial_groups_needed = 0
+                partial_tokens_needed = 0
 
                 for idx in range(num_batches - 1, -1, -1):
                     batch_S = batch_sizes[idx]
@@ -439,8 +440,8 @@ class OQM:
                         full_batches_from_end.append(idx)
                         cumsum_reverse += batch_S
                     else:
-                        tokens_from_this = tokens_needed - cumsum_reverse
-                        partial_groups_needed = tokens_from_this // self.group_size
+                        partial_tokens_needed = tokens_needed - cumsum_reverse
+                        partial_groups_needed = (partial_tokens_needed + self.group_size - 1) // self.group_size
                         if partial_groups_needed > 0:
                             partial_batch_idx = idx
                         break
@@ -461,8 +462,11 @@ class OQM:
 
                     sliced_S = partial_groups_needed * self.group_size
 
-                    k_parts.append(self._dequantize_tensor((k_sliced, k_scales_sliced, k_mins_sliced, sliced_S)))
-                    v_parts.append(self._dequantize_tensor((v_sliced, v_scales_sliced, v_mins_sliced, sliced_S)))
+                    # Decode whole groups, then discard tokens before the exact window.
+                    k_partial = self._dequantize_tensor((k_sliced, k_scales_sliced, k_mins_sliced, sliced_S))
+                    v_partial = self._dequantize_tensor((v_sliced, v_scales_sliced, v_mins_sliced, sliced_S))
+                    k_parts.append(k_partial[:, :, -partial_tokens_needed:, :])
+                    v_parts.append(v_partial[:, :, -partial_tokens_needed:, :])
 
                 if full_batches_from_end:
                     full_batches_from_end.reverse()
