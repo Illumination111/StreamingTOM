@@ -75,7 +75,10 @@ def limit_cpu(n=2):
         raise ValueError('CPU count must be a positive integer')
     if hasattr(os, 'sched_getaffinity'):
         allowed = sorted(os.sched_getaffinity(0))
-        selected = allowed[:n]
+        offset = int(os.environ.get('BASELINE_CPU_OFFSET', '0'))
+        selected = allowed[offset:offset + n]
+        if len(selected) < n:
+            selected = allowed[:n] if len(allowed) >= n else allowed
         # sched_setaffinity(0) applies only to the calling Linux thread.
         # Restrict pre-existing BLAS/PyTorch threads as well.
         for task in Path('/proc/self/task').iterdir():
