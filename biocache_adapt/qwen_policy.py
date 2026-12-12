@@ -3,7 +3,7 @@ import torch
 from streamingtom.modules.ctr import CTR
 from streamingtom.modules.oqm import OQM
 from streamingtom.modules.attention_processor import StreamingTOMAttentionProcessor
-from .qwen_stream import clone_cache, pairs, cache_from, retrieval_cache, slice_cache
+from .qwen_stream import pairs, cache_from, retrieval_cache, slice_cache
 
 
 class Policy:
@@ -38,7 +38,8 @@ class Policy:
 
     def initialize(self, engine):
         self.ctr = CTR({'ctr_retain_tokens': self.config.retain_tokens,
-                        'ctr_similarity_threshold': .8, 'ctr_k': 5, 'ctr_beta': .6})
+                        'ctr_similarity_threshold': self.config.ctr_similarity_threshold,
+                        'ctr_k': self.config.ctr_k, 'ctr_beta': self.config.ctr_beta})
         self.oqm = OQM({'oqm_retrieval_max_tokens': self.config.retrieval_tokens,
                         'oqm_enable_quantization': True, 'oqm_group_size': self.config.group_size,
                         'oqm_init_token_count': engine.system_cache.get_seq_length(),
@@ -92,6 +93,11 @@ class Policy:
         # Only the primary visual embedding defines similarity and cluster membership.
         width = engine.embedding.embedding_dim
         metric = features[..., :width].contiguous() if features.shape[-1] != width else features
+        grid_shape = tuple(grid.flatten().tolist()) if grid is not None else None
+        previous = self.ctr_state.get('last_frame_tokens')
+        if previous is not None and (grid_shape != self.ctr_state.get('grid_shape') or previous.shape != metric.shape):
+            self.ctr_state.pop('last_frame_tokens')
+        self.ctr_state['grid_shape'] = grid_shape
         static, dynamic = self.ctr._classify_tokens(metric, self.ctr_state)
         compressed = self.ctr._compress_single_frame(0, features, attention, static, dynamic, metric[0]).unsqueeze(0)
         pos = positions[:, :, self.ctr.last_selected_positions]
@@ -125,17 +131,32 @@ class Policy:
 
     def query_cache(self, engine, embeddings):
         self.selection_trace = {}
+        system_pairs = pairs(engine.system_cache)
+        strict = self.config.strict_retrieval_budget
+        budget = self.config.retrieval_tokens
+
         def select(i, query):
-            k, v = pairs(engine.system_cache)[i]
+            remaining = budget
+            if strict and cache.stream_extra_tail is not None:
+                # Selection runs after the runtime has appended both query-only
+                # tails (ungrouped CTR features and any odd visible frame).
+                remaining -= cache.stream_extra_tail.get_seq_length()
+
+            k, v = system_pairs[i]
             keys = self.oqm.get_group_keys('stream', i)
             if keys is None or not keys.shape[0]:
+                if strict:
+                    self.selection_trace[i] = []
                 return k.clone(), v.clone()
             groups = query.shape[1] // k.shape[1]
             q = query.reshape(1, k.shape[1], groups, query.shape[2], query.shape[3]).mean(2)
-            indices = self.selector._select_top_k_groups(q[0].mean(1).flatten(), keys,
-                                                        self.config.retrieval_tokens)
+            indices = self.selector._select_top_k_groups(q[0].mean(1).flatten(), keys, remaining,
+                                                         strict_budget=strict)
             self.selection_trace[i] = indices.cpu().tolist()
+            if not indices.numel():
+                return k.clone(), v.clone()
             return self.oqm.get_selective_kv('stream', i, indices)
+
         cache = retrieval_cache(engine.system_cache, select)
         if self.linear_state is not None:
             cache.linear_state = self.linear_state
@@ -144,6 +165,14 @@ class Policy:
             output = engine.forward(features, self._window_cache(engine), positions)
             cache.stream_extra_tail = slice_cache(output.past_key_values, -features.shape[1])
         return cache
+
+    def finalize_query_cache(self, cache):
+        tail = cache.stream_extra_tail
+        if self.config.strict_retrieval_budget and tail is not None:
+            budget = self.config.retrieval_tokens
+            if tail.get_seq_length() > budget:
+                # Keep newest visual positions for unusually small budgets.
+                cache.stream_extra_tail = slice_cache(tail, -budget)
 
     def state(self):
         if self.oqm is None:

@@ -47,6 +47,10 @@ class StreamConfig:
     granularity_topks: tuple = (12, 3, 1)
     scatter_ratio: float = .2
     retrieval_ratio: float = .5
+    ctr_similarity_threshold: float = .8
+    ctr_k: int = 5
+    ctr_beta: float = .6
+    strict_retrieval_budget: bool = False
 
     def __post_init__(self):
         for name in ('max_pixels', 'max_new_tokens', 'cpu_threads', 'cache_tokens',
@@ -55,6 +59,14 @@ class StreamConfig:
                 raise ValueError(f'{name} must be positive')
         if self.quant_bits not in (2, 4):
             raise ValueError('quant_bits must be 2 or 4')
+        if not -1 <= self.ctr_similarity_threshold <= 1:
+            raise ValueError('ctr_similarity_threshold must be in [-1, 1]')
+        if type(self.ctr_k) is not int or self.ctr_k <= 0:
+            raise ValueError('ctr_k must be a positive integer')
+        if not 0 <= self.ctr_beta <= 1:
+            raise ValueError('ctr_beta must be in [0, 1]')
+        if type(self.strict_retrieval_budget) is not bool:
+            raise ValueError('strict_retrieval_budget must be a boolean')
         if not 0 < self.retrieval_ratio <= 1 or not 0 <= self.scatter_ratio <= 1:
             raise ValueError('invalid retrieval/scatter ratio')
         if self.total_budget_bytes is not None and self.total_budget_bytes <= 0:
@@ -192,6 +204,18 @@ def parse_answer(text, options=None, multiple=False):
     indices = sorted(set(ord(x) - 65 for x in letters))
     valid = all(i < len(options) for i in indices) and (multiple or len(indices) == 1)
     return {'text': text, 'valid': valid, 'indices': indices if valid else []}
+
+
+def _format_options(options):
+    for i, option in enumerate(options):
+        label = chr(65 + i)
+        text = str(option)
+        if i < 4:
+            # StreamingBench stores the letter in each option. Only discard a
+            # matching label so text that starts with another letter is kept.
+            text = re.sub(rf'^\s*(?:\(\s*{label}\s*\)|{label}\s*[.)．、:：])\s*',
+                          '', text, count=1, flags=re.IGNORECASE)
+        yield f'{label}. {text}'
 
 
 class QwenStreamAdapter:
@@ -452,23 +476,27 @@ class QwenStreamAdapter:
     def answer(self, query, query_time=None, options=None, multiple=False):
         if self.stream_id is None:
             raise RuntimeError('open_stream first')
+        supplied_prompt = None
         if not isinstance(query, str):
             getter = query.get if isinstance(query, dict) else lambda name, default=None: getattr(query, name, default)
             query_time = getter('query_time', query_time)
             options = getter('options', options)
             multiple = getter('multiple', multiple)
+            supplied_prompt = getter('prompt')
             query = getter('question')
         if query_time is None:
             query_time = self.last_timestamp if self.last_timestamp is not None else 0.
         if self.last_timestamp is not None and self.last_timestamp > query_time:
             raise ValueError('history contains frames beyond query time')
-        if not isinstance(query, str) or not query.strip():
+        if supplied_prompt is not None and (not isinstance(supplied_prompt, str) or not supplied_prompt.strip()):
+            raise ValueError('prompt must be nonempty text')
+        if supplied_prompt is None and (not isinstance(query, str) or not query.strip()):
             raise ValueError('question must be nonempty text')
         if self.dialogue_events and self.dialogue_events[-1]['timestamp'] > query_time:
             raise ValueError('dialogue contains future events')
-        prompt = query
-        if options:
-            prompt += '\n' + '\n'.join(f'{chr(65+i)}. {option}' for i, option in enumerate(options))
+        prompt = query if supplied_prompt is None else supplied_prompt
+        if supplied_prompt is None and options:
+            prompt += '\n' + '\n'.join(_format_options(options))
             prompt += '\nReturn ' + ('all correct option letters, comma-separated.' if multiple else 'only the correct option letter.')
         ids = self.processor.tokenizer(self._question_prompt(prompt),
                                        return_tensors='pt', add_special_tokens=False)['input_ids'].to(self.device)
@@ -488,6 +516,8 @@ class QwenStreamAdapter:
             else:
                 cache = self.forward(features, cache, pos).past_key_values
             position = max(position, int(pos.max()) + 1)
+        if hasattr(self.policy, 'finalize_query_cache'):
+            self.policy.finalize_query_cache(cache)
         positions = torch.arange(position, position + ids.shape[-1], device=self.device).view(1, 1, -1).expand(3, 1, -1)
         if hasattr(getattr(cache, "stream_extra_tail", None), "linear_state"):
             cache.linear_state = cache.stream_extra_tail.linear_state
@@ -589,7 +619,8 @@ def main():
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--config', help='JSON object overriding StreamConfig fields')
     parser.add_argument('--frames-jsonl', required=True, help='ordered JSON lines: timestamp, frame_path')
-    parser.add_argument('--queries-jsonl', required=True, help='ordered JSON lines: query_time, question, optional options/multiple')
+    parser.add_argument('--queries-jsonl', required=True,
+                        help='ordered JSON lines: query_time, question or prompt, optional options/multiple')
     parser.add_argument('--output', required=True)
     parser.add_argument('--max-new-tokens', type=int, default=256)
     parser.add_argument('--cache-tokens', type=int, default=6000)

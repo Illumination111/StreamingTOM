@@ -4,18 +4,20 @@ Exercises the native vision encoder and decoder, GQA/MRoPE, compression,
 retrieval/quantization, repeated query isolation, and streaming tail handling.
 No 7B weights or benchmark data are required.
 """
-import copy
 import json
+import os
 import unittest
-from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+from streamingtom.modules.attention_processor import StreamingTOMAttentionProcessor
 from streamingtom.modules.oqm import OQM
 from .qwen_stream import QwenStreamAdapter, StreamConfig, limit_cpu, pairs, parse_answer, storage_report, retrieval_cache
+from .streamingbench import load
 
-MODEL = '/publicdata/model/Qwen2.5-VL-7B-Instruct'
+MODEL = os.environ.get('QWEN_TEST_PROCESSOR', '/publicdata/model/Qwen2.5-VL-7B-Instruct')
 
 
 def tensors(value):
@@ -30,6 +32,69 @@ def tensors(value):
     elif isinstance(value, (list, tuple)):
         for child in value:
             yield from tensors(child)
+
+
+def make_oqm(group_size=50, window=4800, prefix=15):
+    return OQM({'oqm_retrieval_max_tokens': 12544, 'oqm_enable_quantization': True,
+                'oqm_group_size': group_size, 'oqm_init_token_count': prefix,
+                'oqm_sliding_window_size': window, 'oqm_quantization_bits': 4})
+
+
+class OQMTests(unittest.TestCase):
+    def test_strict_group_budget_at_real_boundary(self):
+        selector = StreamingTOMAttentionProcessor(None, make_oqm())
+        query = torch.tensor([0., 1.])
+        keys = torch.stack((torch.ones(256), torch.arange(256) / 256), dim=1)
+
+        def select(budget, group_keys=keys):
+            return selector._select_top_k_groups(query, group_keys, budget, strict_budget=True).tolist()
+
+        self.assertEqual(selector._select_top_k_groups(query, keys, 12544).tolist(), list(range(5, 256)))
+        self.assertEqual(select(12544), list(range(6, 256)))
+        self.assertEqual(select(12544 - 44), list(range(6, 256)))
+        self.assertEqual(select(12544 - 45), list(range(7, 256)))
+        self.assertEqual(select(12544, keys[:2]), [0, 1])
+        self.assertEqual(select(12544, keys[:0]), [])
+        self.assertEqual(select(49), [])
+        self.assertEqual(select(0), [])
+
+    def test_int4_group_order_constants_and_selective_kv(self):
+        oqm = make_oqm(group_size=4, prefix=2)
+        prefix = torch.tensor([100., 101.]).view(1, 1, 2, 1)
+        oqm.store_system_prompt('video', 0, prefix, -prefix)
+        groups = [torch.tensor(values).view(1, 1, 4, 1)
+                  for values in ([0., 1., 14., 15.], [7.] * 4, [50., 52., 78., 80.])]
+        for batch in (groups[0], torch.cat(groups[1:], 2)):
+            oqm.store_kv_cache('video', 0, batch, -batch)
+            oqm.store_token_keys_as_groups('video', 0, batch.flatten().unsqueeze(1))
+
+        data = oqm.quantized_storage['video'][0]
+        self.assertEqual(data['keys_packed'][0].flatten().tolist(), [0x10, 0xFE])
+        self.assertEqual(data['keys_packed'][1].flatten().tolist(), [0, 0, 0x10, 0xFE])
+        torch.testing.assert_close(data['keys_scales'][1].flatten(), torch.tensor([1e-8, 2.]), rtol=0, atol=0)
+        self.assertEqual(data['keys_mins'][1].flatten().tolist(), [7., 50.])
+        for indices in ([1], [0, 2], [0, 1, 2]):
+            k, v = oqm.get_selective_kv('video', 0, torch.tensor(indices))
+            expected = torch.cat([prefix, *(groups[i] for i in indices)], 2)
+            torch.testing.assert_close(k, expected, rtol=0, atol=0)
+            torch.testing.assert_close(v, -expected, rtol=0, atol=0)
+
+    def test_streamingbench_config_and_legacy_defaults(self):
+        legacy = StreamConfig()
+        self.assertEqual((legacy.ctr_similarity_threshold, legacy.ctr_k, legacy.ctr_beta), (.8, 5, .6))
+        self.assertFalse(legacy.strict_retrieval_budget)
+        config = dict(ctr_similarity_threshold=.9, ctr_k=7, ctr_beta=.6, recent_tokens=4800,
+                      strict_retrieval_budget=True, quant_bits=4, group_size=50,
+                      retrieval_tokens=12544, retain_tokens=50)
+        with patch.object(QwenStreamAdapter, 'load') as mock_load:
+            load(model_path=MODEL, device='cpu', max_new_tokens=8, config=config)
+        resolved = mock_load.call_args.args[0]
+        for name, value in config.items():
+            self.assertEqual(getattr(resolved, name), value)
+        for name, value in [('ctr_k', 0), ('ctr_k', 1.5), ('ctr_similarity_threshold', 1.1),
+                            ('ctr_beta', -1), ('strict_retrieval_budget', 'true')]:
+            with self.subTest(field=name), self.assertRaises(ValueError):
+                StreamConfig(**{name: value})
 
 
 class NativeQwenTests(unittest.TestCase):
@@ -139,9 +204,7 @@ class NativeQwenTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(output.last_hidden_state).all())
 
     def test_oqm_window_keeps_exact_suffix_for_partial_group(self):
-        oqm = OQM({'oqm_retrieval_max_tokens': 12544, 'oqm_enable_quantization': True,
-                   'oqm_group_size': 50, 'oqm_init_token_count': 15,
-                   'oqm_sliding_window_size': 450, 'oqm_quantization_bits': 4})
+        oqm = make_oqm(window=450)
         prefix = torch.ones(1, 1, 15, 2)
         oqm.store_system_prompt('video', 0, prefix, -prefix)
         start = 0
@@ -155,6 +218,105 @@ class NativeQwenTests(unittest.TestCase):
         for window, history in zip(oqm.get_windowed_kv('video', 0), full):
             expected = torch.cat((history[:, :, :15], history[:, :, -392:]), dim=2)
             torch.testing.assert_close(window, expected, rtol=0, atol=0)
+
+    def test_strict_query_budget_shares_tail_space_and_keeps_prefix_once(self):
+        a = self.adapter
+        a.config.strict_retrieval_budget = True
+        a.config.retain_tokens = 3
+        a.config.retrieval_tokens = 23
+        snapshots = []
+
+        def observe(module, args, kwargs):
+            cache = kwargs['past_key_values']
+            if hasattr(cache, 'stream_selector') and kwargs['hidden_states'].shape[1] > 1:
+                snapshots.append(tuple(t.clone() for t in pairs(cache)[module.layer_idx]))
+
+        handle = a.text_model.layers[0].self_attn.register_forward_pre_hook(observe, with_kwargs=True)
+        try:
+            a.answer('Is any history available?')
+            self.assertEqual(a.policy.selection_trace, {0: [], 1: []})
+            prefix = pairs(a.system_cache)[0]
+            prefix_len = prefix[0].shape[2]
+            for actual, expected in zip(snapshots.pop(), prefix):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+            for i in range(12):
+                a.push_frames([(float(i), Image.new('RGB', (112, 112), (i * 13, 40, 190)))])
+            self.assertEqual(a.policy.pending_features[0].shape[1], 2)
+            a.answer('What appears in the video?')
+            self.assertEqual(a.policy.selection_trace, {0: [0, 1, 2, 3], 1: [0, 1, 2, 3]})
+            self.assertEqual(snapshots.pop()[0].shape[2], prefix_len + 16 + 2)
+
+            a.push_frames([(12., Image.new('RGB', (112, 112)))])
+            expected_state = [tensor.clone() for tensor in tensors(a.persistent_state())]
+            a.answer('What appears in the video?')
+            strict_selection = a.policy.selection_trace
+            self.assertEqual(set(strict_selection), {0, 1})
+            self.assertTrue(all(len(indices) == 1 for indices in strict_selection.values()))
+            history = snapshots.pop()
+            expected = a.policy.oqm.get_selective_kv('stream', 0, torch.tensor(strict_selection[0]))
+            for actual, reference in zip(history, expected):
+                self.assertEqual(actual.shape[2], prefix_len + 4 + 2 + 16)
+                torch.testing.assert_close(actual[:, :, :prefix_len + 4], reference, rtol=0, atol=0)
+
+            a.config.retrieval_tokens = 2
+            a.answer('What appears in the video?')
+            self.assertEqual(a.policy.selection_trace, {0: [], 1: []})
+            for actual, prefix_tensor, full in zip(snapshots.pop(), prefix, history):
+                torch.testing.assert_close(actual, torch.cat([prefix_tensor, full[:, :, -2:]], 2), rtol=0, atol=0)
+
+            a.config.strict_retrieval_budget = False
+            a.answer('What appears in the video?')
+            self.assertEqual(a.policy.selection_trace, strict_selection)
+            for actual, strict_result in zip(snapshots.pop(), history):
+                torch.testing.assert_close(actual, strict_result, rtol=0, atol=0)
+            self.assertEqual(len(a.pending), 1)
+            self.assertEqual(len(expected_state), len(list(tensors(a.persistent_state()))))
+            for before, after in zip(expected_state, tensors(a.persistent_state())):
+                torch.testing.assert_close(before, after, rtol=0, atol=0)
+        finally:
+            handle.remove()
+
+    def test_ctr_options_and_grid_reset_for_same_token_count(self):
+        a = self.adapter
+        a.config.ctr_similarity_threshold = .9
+        a.config.ctr_k = 7
+        a.config.ctr_beta = .5
+        a.reset()
+        ctr = a.policy.ctr
+        self.assertEqual((ctr.similarity_threshold, ctr.k, ctr.beta), (.9, 7, .5))
+        original_classify = ctr._classify_tokens
+        states = []
+
+        def classify(metric, state):
+            states.append((metric.shape[1], 'last_frame_tokens' in state))
+            return original_classify(metric, state)
+
+        with patch.object(ctr, '_classify_tokens', side_effect=classify):
+            for i, size in enumerate([(112, 84)] * 4 + [(84, 112)] * 2):
+                a.push_frames([(float(i), Image.new('RGB', size))])
+        self.assertEqual(states, [(12, False), (12, True), (12, False)])
+
+    def test_supplied_prompt_and_normalized_fallback(self):
+        a = self.adapter
+        supplied = '  Official format:\n(A) A compass.\n(B) A sundial.\n'
+        options = ['A. A compass.', '(B) A sundial.', 'c) A coin.', 'None of these.']
+        with patch.object(a, '_question_prompt', wraps=a._question_prompt) as formatter:
+            a.answer({'prompt': supplied, 'question': 'Ignore this', 'options': options})
+            self.assertEqual(formatter.call_args.args, (supplied,))
+            a.answer({'prompt': supplied})
+            self.assertEqual(formatter.call_args.args, (supplied,))
+            a.answer('Which object?', options=options)
+            self.assertEqual(formatter.call_args.args, (
+                'Which object?\nA. A compass.\nB. A sundial.\nC. A coin.\nD. None of these.\n'
+                'Return only the correct option letter.',))
+            a.answer('Which objects?', options=['A compass.', 'A sundial.'], multiple=True)
+            self.assertEqual(formatter.call_args.args, (
+                'Which objects?\nA. A compass.\nB. A sundial.\nReturn all correct option letters, comma-separated.',))
+            a.answer('What happened?')
+            self.assertEqual(formatter.call_args.args, ('What happened?',))
+        with self.assertRaisesRegex(ValueError, 'prompt must be nonempty'):
+            a.answer({'prompt': '   ', 'question': 'Which object?'})
 
     def test_dialogue_future_guard_and_total_budget(self):
         a = self.adapter

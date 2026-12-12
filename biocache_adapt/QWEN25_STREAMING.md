@@ -17,6 +17,7 @@ python -m biocache_adapt.test_qwen_stream
 ```
 
 Tests run a randomly initialized tiny **real Qwen2.5-VL** on CPU. They exercise the native video encoder and decoder, method-specific compression/retrieval, query rollback, causal masks after retrieval, real PTS, odd tails, stream reset, option parsing, dialogue chronology, and storage-budget failures. CPU affinity and frozen weights are checked. Real 7B GPU execution and benchmark quality/latency validation remain pending; these tests establish execution and invariants.
+Set `QWEN_TEST_PROCESSOR` to a local Qwen2.5-VL processor directory (e.g. the 3B checkpoint) if it is not at the default 7B path. Only processor/tokenizer files are loaded by the tests.
 
 ## Usage
 
@@ -33,7 +34,9 @@ report = adapter.close_stream()
 adapter.dispose()
 ```
 
-Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question`; optional `query_id`, `options`, `multiple`). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
+Prepare ordered `frames.jsonl` (`timestamp`, `frame_path`) and `queries.jsonl` (`query_time`, `question` or `prompt`; optional `query_id`, `options`, `multiple`). Frame paths are relative to the manifest. Timestamps are actual video PTS in seconds; the benchmark driver performs common 1-fps sampling. Adapters consume external frames and never seek source videos.
+
+If a query dictionary supplies `prompt`, its text is used verbatim inside the model's chat wrapper. `options` and `multiple` still control answer parsing but do not append anything to the supplied prompt. Otherwise the adapter formats the question and option list, normalizing matching A–D labels once and leaving unlabeled option text intact.
 
 ```bash
 python -m biocache_adapt.qwen_stream \
@@ -65,7 +68,32 @@ Defaults track native growth; they are **not equal-total-byte budgets**. Retriev
 
 ## Method integration
 
-Reuses CTR static/dynamic classification, density clustering/merging, attention-based dynamic selection, and OQM packed quantization/group retrieval. Incoming attention from the last native vision block supplies patch scores; spatial merging and inverse window order align scores with features. CTR retains 50 tokens per temporal pair when available, using centroid source positions for merged-token MRoPE. Native grid sizes replace the fixed 196-token assertion. Incomplete groups are buffered; OQM uses 50-token groups, 4 bits, a 392-token recent encoding context and a 12,544-token query budget. Prefix length comes from the tokenizer. Quantized history and group keys grow with the stream. Source-position MRoPE replaces the LLaVA scalar-position integration.
+Reuses CTR static/dynamic classification, density clustering/merging, attention-based dynamic selection, and OQM packed quantization/group retrieval. Incoming attention from the last native vision block supplies patch scores; spatial merging and inverse window order align scores with features. Native grid sizes replace the fixed 196-token assertion; CTR resets its previous-pair comparison when the grid changes. Merged tokens keep their centroid source positions for MRoPE. OQM buffers features until they form complete quantization groups. The separate system prefix length comes from the tokenizer, and the archive and group keys grow with the stream.
+
+### Qwen2.5-VL-3B StreamingBench long-video configuration
+
+Pass these overrides via the runner's `config` or `--config` JSON:
+
+```json
+{
+  "strict_retrieval_budget": true,
+  "ctr_similarity_threshold": 0.9,
+  "ctr_k": 7,
+  "ctr_beta": 0.6,
+  "recent_tokens": 4800,
+  "quant_bits": 4,
+  "group_size": 50,
+  "retrieval_tokens": 12544,
+  "retain_tokens": 50
+}
+```
+
+Select the local Qwen2.5-VL-3B-Instruct checkpoint separately. CTR retains **up to 50 tokens per Qwen temporal pair** (two sampled frames), a Qwen adaptation of the author's **50 per frame**, not a per-frame reproduction. StreamingBench is a benchmark transfer; the paper's online results are on RVS-Ego and RVS-Movie.
+
+- Strict `retrieval_tokens` caps **visual positions supplied to question attention per layer**, including selected complete OQM groups and query-only tails: ungrouped CTR features and, when present, the repeated odd visible frame. Reserve tail positions first, then choose at most `floor((retrieval_tokens - tail_tokens) / group_size)` available groups. If the tails alone exceed the budget, keep their newest suffix. Neither tail is committed by answering.
+- With no tail, 12,544 allows 250 groups (12,500 positions). With 44 tail positions it still allows 250 groups; with 45 it allows 249. For short or empty history, only available groups are selected. The system prefix is separate and appears exactly once; question and generated text are also outside the visual cap.
+- `recent_tokens=4800` is the encoding window used when building visual KV, including for temporary tails. Its tokens remain eligible for OQM selection but are not separately appended to question attention. The visual cap is not a bound on archive bytes or the packed data processed by OQM reconstruction.
+- Legacy defaults stay at CTR `0.8 / 5 / 0.6`, `recent_tokens=392`, and `strict_retrieval_budget=False`. Legacy selection rounds up (up to 251 groups, or 12,550 positions, at a nominal 12,544 before any query-only tails).
 
 ## Validation limits
 

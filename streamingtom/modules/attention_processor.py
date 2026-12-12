@@ -99,20 +99,24 @@ class StreamingTOMAttentionProcessor:
 
         return retrieved_k, retrieved_v
 
-    def _select_top_k_groups(self, query_repr: torch.Tensor, group_keys: torch.Tensor, budget: int) -> torch.Tensor:
+    def _select_top_k_groups(self, query_repr: torch.Tensor, group_keys: torch.Tensor, budget: int,
+                             *, strict_budget: bool = False) -> torch.Tensor:
         assert query_repr.dim() == 1 and group_keys.dim() == 2
         assert query_repr.shape[0] == group_keys.shape[1]
-        assert budget > 0
 
         tokens_per_group = self.oqm.group_size
         num_groups = group_keys.shape[0]
-        budget_groups = (budget + tokens_per_group - 1) // tokens_per_group
-        assert num_groups > 0 and budget_groups > 0
+        if strict_budget:
+            assert budget >= 0
+            budget_groups = budget // tokens_per_group
+        else:
+            assert budget > 0 and num_groups > 0
+            budget_groups = (budget + tokens_per_group - 1) // tokens_per_group
 
+        if budget_groups == 0:
+            return torch.empty(0, device=group_keys.device, dtype=torch.long)
         if budget_groups >= num_groups:
             return torch.arange(num_groups, device=group_keys.device)
-        if budget_groups <= 0:
-            return torch.tensor([], device=group_keys.device, dtype=torch.long)
 
         query_repr_norm = torch.nn.functional.normalize(query_repr.float(), p=2, dim=0)
         group_keys_norm = torch.nn.functional.normalize(group_keys.float(), p=2, dim=1)
